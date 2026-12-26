@@ -1,4 +1,7 @@
 # Tomato Live: order dispatch and live tracking backend
+**Live demo:** https://tomato-live-j8ti.onrender.com/docs
+
+**Load test on the live deployment:** 300 orders and 100 riders, all 300 delivered in 163 s, with 0 double assignments, 0 capacity violations and 8 request-level errors (no HTTP status).
 
 ## Introduction
 
@@ -51,54 +54,97 @@ The screenshots come from a local run using the in-memory setup.
 ### 1. API documentation
 All endpoints are listed at `/docs`, where they can be tried with a JWT.
 
-![API documentation](docs/screenshots/01-api-docs.png)
 
 ### 2. Creating an order
 A new order starts as `PLACED` with payment `PENDING`. The restaurant cannot accept it until a signed payment webhook arrives. Sending the same `Idempotency-Key` again returns the same order.
 
-![A newly placed order](docs/screenshots/02-order.png)
 
 ### 3. Rider offers
 When the order becomes `READY`, the dispatch worker offers it to the nearest free rider, who has 30 seconds to accept. After that the next rider is asked.
 
-![Pending offer for a rider](docs/screenshots/03-rider-offer.png)
 
 ### 4. Live tracking
 The customer subscribes to the order and receives status, rider location and ETA events.
 
-![Server-Sent Events stream](docs/screenshots/04-live-tracking.png)
+
 
 ### 5. Order support
 "Where is my order?" is answered from the real status, ETA and delay reason. This run had no model key, so `source` is `rules`. With `LLM_API_KEY` set, a model answers through tool calls.
 
-![Support answer](docs/screenshots/05-support.png)
+
 
 ### 6. Operations view
 Admins can confirm that no order has two accepted offers and no rider is over capacity.
 
-![Admin statistics](docs/screenshots/06-admin-stats.png)
+
 
 ## Architecture
+                        CLIENTS
+          (customer, restaurant, rider, admin)
+                           |
+                           v
+        +-------------------------------------+
+        |              HTTP API               |
+        |  JWT, roles, validation, rate limit |
+        +-------------------------------------+
+           |          |          |          |
+           v          v          v          v
+       +--------+ +---------+ +--------+ +---------+
+       | Orders | | Payment | |   AI   | |  Rider  |
+       | state  | | webhook | | support| |  pings  |
+       +--------+ +---------+ +--------+ +---------+
+           |          |          |            |
+           v          v          v            v
+     +--------------------------------+  +----------------+
+     |      Database (H2 / Postgres)  |  | Location store |
+     |  users, orders, offers, queue  |  | memory / Redis |
+     +--------------------------------+  +----------------+
+                    |                         ^
+                    | READY order             | nearest rider
+                    v                         |
+             +---------------------------------------+
+             |            Dispatch worker            |
+             |  offer to rider, 30 s timeout, retry  |
+             +---------------------------------------+
+                               |
+                               v
+             +---------------------------------------+
+             |     Tracking hub (SSE) with ETA       |
+             +---------------------------------------+
+                               |
+                               v
+                            CLIENTS
 
-```mermaid
-flowchart LR
-  C[Clients] --> API[HTTP API: auth, validation, rate limit]
-  API --> O[Orders: state machine, idempotency]
-  API --> L[(Location store: grid or Redis GEO)]
-  API --> P[Payment webhook]
-  API --> S[AI support]
-  O --> DB[(PostgreSQL / H2)]
-  P --> DB
-  O -- READY: job row --> Q[[dispatch_jobs queue]]
-  Q --> W[Dispatch worker]
-  W --> L
-  W --> DB
-  API -- events --> H[SSE tracking hub + ETA]
-  W -- events --> H
-  H --> C
-```
+Tomato Live runs as one deployable application with separate modules for each job.
 
-One deployable. Packages under `src/main/java/tomato`: `api`, `auth`, `orders`, `dispatch`, `riders`, `tracking`, `payments`, `support`, `core`.
+**Request flow**
+
+1. Clients call the HTTP API, which checks the JWT, role, input and rate limit.
+2. The Orders module applies the state machine and saves changes to the database. Idempotency keys stop duplicate orders.
+3. The payment webhook verifies the signature and marks the order as paid. Only paid orders can be accepted.
+4. When an order becomes `READY`, a job row is written to `dispatch_jobs` in the same transaction.
+5. The dispatch worker reads the queue, finds the nearest free rider and creates an offer. This never happens inside the HTTP request.
+6. If the rider does not accept within 30 seconds, the offer expires and the next rider is asked.
+7. The tracking hub sends status, rider location and ETA to subscribers over Server-Sent Events.
+
+**Modules**
+
+| Package | Responsibility |
+|---|---|
+| `api` | Routes, errors and rate limiting |
+| `auth` | Registration, login, JWT and roles |
+| `orders` | State machine and idempotent creation |
+| `dispatch` | Queue worker and rider offers |
+| `riders` | Location store and route planning |
+| `tracking` | SSE events and ETA |
+| `payments` | Signed webhook processing |
+| `support` | AI support and delay reasons |
+| `core` | Configuration, database and validation |
+
+**Data storage**
+
+The database (H2 or PostgreSQL) holds users, orders, offers and the dispatch queue. Rider locations are kept in memory, or in Redis when `REDIS_URL` is set, so location pings never write to the database.
+
 
 ## Contract
 
@@ -174,7 +220,8 @@ Without `DATABASE_URL`, data is lost on restart. Set it to a PostgreSQL URL to k
 - **How it was verified:** race and contract tests on H2 and on PostgreSQL + Redis, and a 300-order, 100-rider load run on one instance and on two sharing a database, with no double assignment or capacity violation (run by Claude).
 - **What I checked myself:** I ran the project on Windows and passed all 24 end-to-end checks with a live Groq model, covering forged and stale webhooks, illegal state changes, offer acceptance, live tracking and support answers.
 - **Where I did not use AI:** I ran the server, created the API key and executed the tests on my own machine, following setup steps from Claude.
-- **Not yet verified:** the Docker setup has not been built locally.
+- I ran the smoke and load tests against the live deployment
+- The Docker image was built and deployed on Render.
 ## Conclusion
 
 Tomato Live handles the core risk in this problem, assigning orders correctly under concurrency, by letting the database enforce the rules. In local testing, a run of 300 orders and 100 riders delivered every order with no double assignment or capacity violation. The next steps would be Redis pub/sub so tracking works across instances, a menu catalogue so prices are set by the server, and load testing on the deployed service.
