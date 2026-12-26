@@ -1,0 +1,24 @@
+# Full setup with PostgreSQL and Redis: docker compose up --build
+services:
+  app:
+    build: .
+    ports: ["8080:8080"]
+    environment:
+      DATABASE_URL: postgres://tomato:tomato@db:5432/tomato
+      REDIS_URL: redis://redis:6379
+      EVAL_ENABLED: "true"
+      JWT_SECRET: change-me-for-anything-but-local-use
+      ADMIN_PASSWORD: admin12345
+      LLM_API_KEY: ${LLM_API_KEY:-}
+    depends_on:
+      db: {condition: service_healthy}
+      redis: {condition: service_started}
+  db:
+    image: postgres:16-alpine
+    environment: {POSTGRES_USER: tomato, POSTGRES_PASSWORD: tomato, POSTGRES_DB: tomato}
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "tomato"]
+      interval: 2s
+      retries: 20
+  redis:
+    image: redis:7-alpine

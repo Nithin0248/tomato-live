@@ -1,0 +1,13 @@
+# Render: New > Blueprint > pick this repository.
+services:
+  - type: web
+    name: tomato-live
+    runtime: docker
+    plan: free
+    healthCheckPath: /health
+    envVars:
+      - {key: EVAL_ENABLED, value: "true"}
+      - {key: WEBHOOK_SECRET, value: whsec_aiopen_r2_test}
+      - {key: JWT_SECRET, generateValue: true}
+      - {key: ADMIN_PASSWORD, generateValue: true}
+      - {key: LLM_API_KEY, sync: false}
